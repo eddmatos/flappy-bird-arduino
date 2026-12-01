@@ -11,179 +11,314 @@ import pygame
 import serial
 
 # ============================================================
-# 1. CONEXAO COM O ARDUINO E LEITURA DO SENSOR
+# 1. CONEXÃO COM O ARDUINO E LEITURA DO SENSOR
 # ============================================================
 
-PORTA = "COM6"  # Altere para a porta exibida em Ferramentas > Porta.
+import atexit
+from serial.tools import list_ports
+
+PORTA_PREFERIDA = "COM6"  # Porta usada anteriormente; o código também tenta localizar o CH340.
+PORTA = PORTA_PREFERIDA
 BAUD_RATE = 9600
 
-# A porta aberta nao significa que o sensor ja esta enviando dados.
-# O jogo so considera o Arduino ativo depois de receber uma distancia valida.
 arduino = None
 PORTA_SERIAL_ABERTA = False
 STATUS_ARDUINO = "DESCONECTADO"
 ULTIMA_LEITURA_VALIDA = 0.0
 ULTIMA_ATIVIDADE_SERIAL = 0.0
+MOMENTO_ABERTURA_PORTA = 0.0
+ULTIMO_BYTE_SERIAL = 0.0
 TEMPO_MAXIMO_SEM_LEITURA = 2.5
 INTERVALO_TENTATIVA_CONEXAO = 3.0
 PROXIMA_TENTATIVA_CONEXAO = 0.0
+ULTIMO_ERRO_CONEXAO = 0.0
 
-# O Arduino deve enviar uma linha por leitura, por exemplo: 23.5\n
-distancia_cm = 27.5
+# O Arduino deve enviar uma distância por linha, por exemplo: 23.5\n.
+# Também são aceitas mensagens como "Distância: 23,5 cm" e linhas terminadas em CR.
+distancia_cm = 20.0
 buffer_serial = ""
 leituras_sensor = deque(maxlen=5)
 ultima_mensagem_serial = ""
 
 
-def conectar_arduino(aguardar_reinicializacao=False):
-    """Abre a porta. O status so muda para ATIVO apos receber distancia valida."""
-    global arduino, PORTA_SERIAL_ABERTA, STATUS_ARDUINO
-    global PROXIMA_TENTATIVA_CONEXAO, ULTIMA_ATIVIDADE_SERIAL
+def fechar_arduino():
+    """Fecha a porta serial e libera a referência para permitir nova abertura."""
+    global arduino, PORTA_SERIAL_ABERTA, buffer_serial
 
+    conexao = arduino
+    arduino = None
+    PORTA_SERIAL_ABERTA = False
+    buffer_serial = ""
+
+    if conexao is not None:
+        try:
+            if conexao.is_open:
+                conexao.close()
+        except (serial.SerialException, OSError, AttributeError):
+            pass
+
+
+atexit.register(fechar_arduino)
+
+
+def obter_portas_candidatas():
+    """Prioriza o CH340/Arduino detectado no Windows e depois tenta a COM configurada."""
     try:
-        arduino = serial.Serial(
-            port=PORTA,
-            baudrate=BAUD_RATE,
-            timeout=0,
-            write_timeout=0.2
+        portas = list(list_ports.comports())
+    except Exception:
+        portas = []
+
+    def parece_arduino_ou_usb_serial(porta):
+        descricao = " ".join([
+            str(getattr(porta, "description", "") or ""),
+            str(getattr(porta, "manufacturer", "") or ""),
+            str(getattr(porta, "product", "") or ""),
+            str(getattr(porta, "hwid", "") or ""),
+        ]).lower()
+        vid = getattr(porta, "vid", None)
+        pid = getattr(porta, "pid", None)
+        identificadores_usb = {
+            (0x1A86, 0x7523),  # CH340/CH341, comum em placas Arduino Uno compatíveis
+            (0x1A86, 0x5523),
+            (0x10C4, 0xEA60),  # CP210x
+            (0x0403, 0x6001),  # FTDI
+        }
+        return (
+            (vid, pid) in identificadores_usb
+            or any(nome in descricao for nome in (
+                "ch340", "ch341", "arduino", "usb-serial", "usb serial",
+                "usb serial device", "cp210", "ftdi"
+            ))
         )
-        PORTA_SERIAL_ABERTA = True
-        STATUS_ARDUINO = "AGUARDANDO"
-        ULTIMA_ATIVIDADE_SERIAL = time.monotonic()
-        PROXIMA_TENTATIVA_CONEXAO = time.monotonic() + INTERVALO_TENTATIVA_CONEXAO
 
-        # Na primeira abertura, aguarda o Uno reiniciar. Nas reconexoes,
-        # nao bloqueia o loop do jogo: os dados serao lidos assim que chegarem.
-        if aguardar_reinicializacao:
-            time.sleep(2)
-            try:
-                arduino.reset_input_buffer()
-            except (serial.SerialException, OSError):
-                pass
+    reconhecidas = [p.device for p in portas if parece_arduino_ou_usb_serial(p)]
+    disponiveis = [p.device for p in portas]
+    candidatas = []
 
-        print(f"Porta {PORTA} aberta. Aguardando dados do sensor...")
-        print("Formato aceito: uma distancia em centimetros por linha, por exemplo 23.5")
+    # Se a COM preferida também for a placa reconhecida, tenta-a primeiro.
+    if PORTA_PREFERIDA in reconhecidas:
+        candidatas.append(PORTA_PREFERIDA)
 
-    except (serial.SerialException, OSError) as erro:
-        arduino = None
-        PORTA_SERIAL_ABERTA = False
-        STATUS_ARDUINO = "DESCONECTADO"
-        PROXIMA_TENTATIVA_CONEXAO = time.monotonic() + INTERVALO_TENTATIVA_CONEXAO
-        print(f"Nao foi possivel abrir {PORTA}: {erro}")
-        print("Feche o Monitor Serial, confira a porta COM e tente novamente.")
-        print("O jogo abrira em modo teclado: W/S ou setas para controlar.")
+    # Caso a placa tenha mudado de COM (por exemplo, de COM6 para COM4), encontra-a.
+    for dispositivo in reconhecidas:
+        if dispositivo not in candidatas:
+            candidatas.append(dispositivo)
+
+    # Se a descrição USB não identificar a placa, ainda tenta a COM escolhida manualmente.
+    if PORTA_PREFERIDA in disponiveis and PORTA_PREFERIDA not in candidatas:
+        candidatas.append(PORTA_PREFERIDA)
+
+    # Mantém uma última tentativa na COM preferida mesmo se o Windows não a listar.
+    if not candidatas:
+        candidatas.append(PORTA_PREFERIDA)
+
+    return candidatas
+
+
+def conectar_arduino(aguardar_reinicializacao=False):
+    """Tenta abrir a placa; só declara o sensor ativo após receber uma distância válida."""
+    global arduino, PORTA, PORTA_SERIAL_ABERTA, STATUS_ARDUINO
+    global PROXIMA_TENTATIVA_CONEXAO, ULTIMA_ATIVIDADE_SERIAL
+    global MOMENTO_ABERTURA_PORTA, ULTIMO_ERRO_CONEXAO
+    global buffer_serial, leituras_sensor, ultima_mensagem_serial
+
+    if arduino is not None:
+        try:
+            if arduino.is_open:
+                return True
+        except (serial.SerialException, OSError, AttributeError):
+            fechar_arduino()
+
+    fechar_arduino()
+    erros = []
+
+    for porta_candidata in obter_portas_candidatas():
+        try:
+            conexao = serial.Serial(
+                port=porta_candidata,
+                baudrate=BAUD_RATE,
+                timeout=0.03,
+                write_timeout=0.2,
+            )
+            arduino = conexao
+            PORTA = porta_candidata
+            PORTA_SERIAL_ABERTA = True
+            STATUS_ARDUINO = "AGUARDANDO"
+            agora = time.monotonic()
+            MOMENTO_ABERTURA_PORTA = agora
+            ULTIMA_ATIVIDADE_SERIAL = agora
+            PROXIMA_TENTATIVA_CONEXAO = agora + INTERVALO_TENTATIVA_CONEXAO
+            buffer_serial = ""
+            leituras_sensor.clear()
+            ultima_mensagem_serial = ""
+
+            # Abrir a serial reinicia o Arduino Uno. Aguarda a inicialização,
+            # mas não descarta dados recebidos depois desse período.
+            if aguardar_reinicializacao:
+                time.sleep(2.0)
+                try:
+                    if arduino is not None and arduino.is_open:
+                        arduino.reset_input_buffer()
+                except (serial.SerialException, OSError, AttributeError):
+                    pass
+                ULTIMA_ATIVIDADE_SERIAL = time.monotonic()
+
+            print(f"Porta {PORTA} aberta a {BAUD_RATE} bauds. Aguardando dados do sensor...")
+            print("A placa será marcada como conectada quando chegar uma distância entre 2 e 60 cm.")
+            return True
+
+        except (serial.SerialException, OSError) as erro:
+            erros.append(f"{porta_candidata}: {erro}")
+            fechar_arduino()
+
+    STATUS_ARDUINO = "DESCONECTADO"
+    PROXIMA_TENTATIVA_CONEXAO = time.monotonic() + INTERVALO_TENTATIVA_CONEXAO
+    agora = time.monotonic()
+    if agora - ULTIMO_ERRO_CONEXAO >= 5.0:
+        detalhe = " | ".join(erros) if erros else "Nenhuma porta serial compatível foi encontrada."
+        print(f"Não foi possível conectar ao Arduino. Portas tentadas: {detalhe}")
+        print("Feche o Monitor Serial, confira o cabo USB e verifique a porta no Gerenciador de Dispositivos.")
+        print("O jogo continuará em modo teclado: W/S ou setas para controlar.")
+        ULTIMO_ERRO_CONEXAO = agora
+    return False
 
 
 def interpretar_distancia(linha):
-    """Aceita tanto '23.5' quanto mensagens como 'Distancia: 23.5 cm'."""
+    """Extrai a última medida numérica de linhas como '23.5' ou 'Distância: 23,5 cm'."""
     numeros = re.findall(r"[-+]?(?:\d+[.,]?\d*|[.,]\d+)", linha)
     if not numeros:
         return None
-
     try:
         return float(numeros[-1].replace(",", "."))
     except ValueError:
         return None
 
 
+def processar_linha_serial(linha, agora):
+    """Processa uma linha; -1/0/sem eco não apaga uma leitura válida recente."""
+    global distancia_cm, STATUS_ARDUINO, ULTIMA_LEITURA_VALIDA
+    global ultima_mensagem_serial
+
+    linha = linha.strip()
+    if not linha:
+        return
+
+    ultima_mensagem_serial = linha[:80]
+    valor = interpretar_distancia(linha)
+
+    if valor is None:
+        # Não derruba uma leitura recente por causa de mensagens de diagnóstico.
+        if not sensor_esta_ativo():
+            STATUS_ARDUINO = "FORMATO_INVALIDO"
+        return
+
+    # O sketch original do projeto usa -1 quando o ultrassom não recebe eco.
+    # Esses valores são ignorados; o sensor permanece ativo enquanto houver
+    # uma leitura válida recente, como no código Python original do jogo.
+    if 2.0 <= valor <= 60.0:
+        leituras_sensor.append(valor)
+        distancia_cm = median(leituras_sensor)
+        ULTIMA_LEITURA_VALIDA = agora
+        STATUS_ARDUINO = "ATIVO"
+    elif not sensor_esta_ativo():
+        STATUS_ARDUINO = "SEM_ECO"
+
+
 def atualizar_sensor():
-    """Consome a serial, valida as leituras e detecta dados que pararam."""
-    global distancia_cm, buffer_serial, STATUS_ARDUINO
-    global ULTIMA_LEITURA_VALIDA, ULTIMA_ATIVIDADE_SERIAL
-    global ultima_mensagem_serial, PORTA_SERIAL_ABERTA, arduino
+    """Lê a serial sem bloquear o Pygame e tenta reconectar quando necessário."""
+    global STATUS_ARDUINO, ULTIMA_ATIVIDADE_SERIAL, ULTIMO_BYTE_SERIAL
+    global buffer_serial, PROXIMA_TENTATIVA_CONEXAO, arduino
 
     agora = time.monotonic()
 
-    if arduino is None or not PORTA_SERIAL_ABERTA or not arduino.is_open:
+    if arduino is None or not PORTA_SERIAL_ABERTA:
         STATUS_ARDUINO = "DESCONECTADO"
         if agora >= PROXIMA_TENTATIVA_CONEXAO:
             conectar_arduino(aguardar_reinicializacao=False)
         return
 
     try:
+        if not arduino.is_open:
+            fechar_arduino()
+            STATUS_ARDUINO = "DESCONECTADO"
+            PROXIMA_TENTATIVA_CONEXAO = agora + INTERVALO_TENTATIVA_CONEXAO
+            return
+
         quantidade = arduino.in_waiting
         if quantidade > 0:
             dados = arduino.read(quantidade)
             buffer_serial += dados.decode("utf-8", errors="ignore")
             ULTIMA_ATIVIDADE_SERIAL = agora
+            ULTIMO_BYTE_SERIAL = agora
 
-        # Alguns sketches terminam linhas com CR, outros com LF.
-        buffer_serial = buffer_serial.replace("\r", "\n")
-        if len(buffer_serial) > 500:
-            buffer_serial = buffer_serial[-250:]
+        # Trata tanto LF/CRLF quanto CR isolado como final de linha.
+        if "\r" in buffer_serial:
+            buffer_serial = buffer_serial.replace("\r\n", "\n").replace("\r", "\n")
 
-        while "\n" in buffer_serial:
-            linha, buffer_serial = buffer_serial.split("\n", 1)
-            linha = linha.strip()
-            if not linha:
-                continue
+        linhas = buffer_serial.split("\n")
+        buffer_serial = linhas.pop()  # Mantém apenas o fragmento ainda incompleto.
+        for linha in linhas:
+            processar_linha_serial(linha, agora)
 
-            ultima_mensagem_serial = linha[:80]
-            valor = interpretar_distancia(linha)
+        # Compatibilidade com sketches que usam Serial.print() sem newline:
+        # se o fluxo ficar quieto por 120 ms, tenta interpretar o fragmento recebido.
+        if buffer_serial and ULTIMO_BYTE_SERIAL and agora - ULTIMO_BYTE_SERIAL >= 0.08:
+            fragmento = buffer_serial.strip()
+            buffer_serial = ""
+            if fragmento:
+                processar_linha_serial(fragmento, agora)
 
-            if valor is None:
-                STATUS_ARDUINO = "FORMATO_INVALIDO"
-                continue
-
-            # -1, 0 ou valores acima de 60 indicam ausencia/fora da faixa
-            # para este controle. Ainda assim, a comunicacao serial existe.
-            if 2.0 <= valor <= 60.0:
-                leituras_sensor.append(valor)
-                distancia_cm = median(leituras_sensor)
-                ULTIMA_LEITURA_VALIDA = agora
-                STATUS_ARDUINO = "ATIVO"
-            else:
-                STATUS_ARDUINO = "SEM_ECO"
-
-        # Se pararem de chegar valores validos, nao fingir que o sensor funciona.
-        if STATUS_ARDUINO == "ATIVO" and agora - ULTIMA_LEITURA_VALIDA > TEMPO_MAXIMO_SEM_LEITURA:
-            STATUS_ARDUINO = "SEM_DADOS"
-        elif STATUS_ARDUINO == "AGUARDANDO" and agora - ULTIMA_ATIVIDADE_SERIAL > 5.0:
+        # A fonte da verdade é a idade da última distância válida, não a última
+        # mensagem recebida. Assim, um -1 ocasional não desativa o controle.
+        idade_leitura = agora - ULTIMA_LEITURA_VALIDA
+        if ULTIMA_LEITURA_VALIDA > 0 and idade_leitura <= TEMPO_MAXIMO_SEM_LEITURA:
+            STATUS_ARDUINO = "ATIVO"
+        elif agora - MOMENTO_ABERTURA_PORTA <= 5.0:
+            if STATUS_ARDUINO not in ("FORMATO_INVALIDO", "SEM_ECO"):
+                STATUS_ARDUINO = "AGUARDANDO"
+        elif ULTIMA_ATIVIDADE_SERIAL and agora - ULTIMA_ATIVIDADE_SERIAL <= 1.5:
+            if STATUS_ARDUINO not in ("FORMATO_INVALIDO", "SEM_ECO"):
+                STATUS_ARDUINO = "SEM_DADOS"
+        else:
             STATUS_ARDUINO = "SEM_DADOS"
 
-    except (serial.SerialException, OSError) as erro:
-        print(f"A comunicacao com o Arduino foi interrompida: {erro}")
-        try:
-            arduino.close()
-        except Exception:
-            pass
-        arduino = None
-        PORTA_SERIAL_ABERTA = False
+    except (serial.SerialException, OSError, AttributeError) as erro:
+        print(f"A comunicação com o Arduino foi interrompida: {erro}")
+        fechar_arduino()
         STATUS_ARDUINO = "DESCONECTADO"
         PROXIMA_TENTATIVA_CONEXAO = time.monotonic() + INTERVALO_TENTATIVA_CONEXAO
 
 
 def sensor_esta_ativo():
-    """Retorna True somente se uma distancia valida chegou recentemente."""
+    """Retorna True somente se uma distância válida chegou recentemente."""
     return (
-        STATUS_ARDUINO == "ATIVO"
+        arduino is not None
+        and PORTA_SERIAL_ABERTA
+        and STATUS_ARDUINO == "ATIVO"
         and time.monotonic() - ULTIMA_LEITURA_VALIDA <= TEMPO_MAXIMO_SEM_LEITURA
     )
 
 
 def reconectar_arduino():
-    """Permite reiniciar a comunicacao serial pressionando C."""
-    global arduino, PORTA_SERIAL_ABERTA, STATUS_ARDUINO
-    global PROXIMA_TENTATIVA_CONEXAO, ULTIMA_LEITURA_VALIDA, buffer_serial
+    """Reinicia a tentativa de comunicação; chamado pelo atalho F5."""
+    global STATUS_ARDUINO, PROXIMA_TENTATIVA_CONEXAO
+    global ULTIMA_LEITURA_VALIDA, ULTIMA_ATIVIDADE_SERIAL
+    global buffer_serial, ultima_mensagem_serial, MOMENTO_ABERTURA_PORTA
 
-    if arduino is not None:
-        try:
-            if arduino.is_open:
-                arduino.close()
-        except (serial.SerialException, OSError):
-            pass
-
-    arduino = None
-    PORTA_SERIAL_ABERTA = False
+    fechar_arduino()
     STATUS_ARDUINO = "DESCONECTADO"
     ULTIMA_LEITURA_VALIDA = 0.0
+    ULTIMA_ATIVIDADE_SERIAL = 0.0
+    MOMENTO_ABERTURA_PORTA = 0.0
     buffer_serial = ""
+    ultima_mensagem_serial = ""
+    leituras_sensor.clear()
     PROXIMA_TENTATIVA_CONEXAO = 0.0
-    conectar_arduino(aguardar_reinicializacao=False)
+    conectar_arduino(aguardar_reinicializacao=True)
 
 
+# Tenta conectar na inicialização. Se falhar, o jogo continua no teclado.
 conectar_arduino(aguardar_reinicializacao=True)
-
 
 # ============================================================
 # 2. RANKING PERSISTENTE
@@ -231,7 +366,7 @@ def carregar_ranking():
         return ranking_carregado
 
     except (OSError, json.JSONDecodeError) as erro:
-        print(f"Nao foi possivel ler o ranking: {erro}")
+        print(f"Não foi possível ler o ranking: {erro}")
         return []
 
 
@@ -241,7 +376,7 @@ def salvar_ranking(ranking):
         with ARQUIVO_RANKING.open("w", encoding="utf-8") as arquivo:
             json.dump(ranking, arquivo, ensure_ascii=False, indent=4)
     except OSError as erro:
-        print(f"Nao foi possivel salvar o ranking: {erro}")
+        print(f"Não foi possível salvar o ranking: {erro}")
 
 
 def melhor_pontuacao(nome):
@@ -303,15 +438,14 @@ CHAO_ALTURA = 52
 ALTURA_TAMPA = 28
 ALTURA_AREA_JOGO = ALTURA - CHAO_ALTURA
 
-pygame.display.set_caption("Flappy Bird - Arduino Ultrassonico")
+pygame.display.set_caption("Flappy Bird - Arduino Ultrassônico")
 
 try:
     tela = pygame.display.set_mode((LARGURA, ALTURA), pygame.FULLSCREEN)
 except pygame.error as erro:
-    print(f"Nao foi possivel abrir a tela cheia: {erro}")
+    print(f"Não foi possível abrir a tela cheia: {erro}")
     print("Verifique se o monitor suporta 1366 x 768 pixels.")
-    if arduino is not None and arduino.is_open:
-        arduino.close()
+    fechar_arduino()
     pygame.quit()
     raise SystemExit(1)
 
@@ -342,7 +476,7 @@ CINZA_CLARO = (215, 225, 238)
 
 PERSONAGENS = {
     "classico": {
-        "nome": "Classico",
+        "nome": "Clássico",
         "corpo": (255, 193, 40),
         "asa": (235, 132, 35),
         "bico": (255, 120, 35),
@@ -943,7 +1077,7 @@ def desenhar_hud(superficie):
 # 10. MENU PRINCIPAL E INTERFACE
 # ============================================================
 
-# O menu foi organizado em tres paineis: jogador/personagem, mapas e ranking.
+# Três painéis equilibrados: jogador, cenários e ranking.
 PAINEL_JOGADOR = pygame.Rect(42, 142, 404, 475)
 PAINEL_MAPAS = pygame.Rect(462, 142, 404, 475)
 PAINEL_RANKING = pygame.Rect(882, 142, 442, 475)
@@ -969,7 +1103,6 @@ RECT_SURPRESA = pygame.Rect(68, 648, 285, 58)
 RECT_COMECAR = pygame.Rect(456, 642, 455, 66)
 RECT_SAIR = pygame.Rect(1013, 648, 285, 58)
 
-# Botoes da tela de fim de jogo.
 RECT_REINICIAR = pygame.Rect(LARGURA // 2 - 270, 500, 245, 62)
 RECT_VOLTAR_MENU = pygame.Rect(LARGURA // 2 + 25, 500, 245, 62)
 
@@ -983,24 +1116,66 @@ COR_CARTAO = (15, 38, 68)
 COR_CARTAO_HOVER = (25, 57, 91)
 
 
+def fonte_ajustada(texto, largura_maxima, tamanho=16, minimo=9, negrito=True):
+    """Escolhe o maior tamanho de fonte que cabe na largura disponível."""
+    tamanho = max(minimo, int(tamanho))
+    for tamanho_atual in range(tamanho, minimo - 1, -1):
+        fonte = pygame.font.SysFont("verdana", tamanho_atual, bold=negrito)
+        if fonte.size(str(texto))[0] <= largura_maxima:
+            return fonte, str(texto)
+
+    fonte = pygame.font.SysFont("verdana", minimo, bold=negrito)
+    texto_curto = str(texto)
+    while texto_curto and fonte.size(texto_curto + "…")[0] > largura_maxima:
+        texto_curto = texto_curto[:-1]
+    return fonte, (texto_curto.rstrip() + "…") if texto_curto else "…"
+
+
+def desenhar_texto_ajustado(superficie, texto, cor, retangulo, tamanho=16,
+                             minimo=9, alinhamento="esquerda", negrito=True):
+    """Desenha texto sem ultrapassar a área indicada."""
+    fonte, texto_final = fonte_ajustada(
+        texto, max(1, retangulo.width), tamanho, minimo, negrito
+    )
+    imagem = fonte.render(texto_final, True, cor)
+    clip_anterior = superficie.get_clip()
+    superficie.set_clip(retangulo)
+
+    if alinhamento == "centro":
+        x = retangulo.centerx - imagem.get_width() // 2
+    elif alinhamento == "direita":
+        x = retangulo.right - imagem.get_width()
+    else:
+        x = retangulo.x
+
+    y = retangulo.centery - imagem.get_height() // 2
+    superficie.blit(imagem, (x, y))
+    superficie.set_clip(clip_anterior)
+
+
 def desenhar_texto_central(superficie, texto, fonte, cor, centro_x, y):
-    imagem = fonte.render(texto, True, cor)
+    largura_maxima = LARGURA - 80
+    fonte_final, texto_final = fonte_ajustada(
+        texto, largura_maxima, fonte.get_height(), 12, True
+    )
+    imagem = fonte_final.render(texto_final, True, cor)
     superficie.blit(imagem, (centro_x - imagem.get_width() // 2, y))
 
 
 def desenhar_painel_menu(superficie, retangulo, acento=(83, 171, 215)):
-    """Desenha um painel translúcido com contorno discreto."""
     camada = pygame.Surface(retangulo.size, pygame.SRCALPHA)
     pygame.draw.rect(camada, COR_PAINEL, camada.get_rect(), border_radius=22)
     pygame.draw.rect(
-        camada, (*acento, 105), camada.get_rect(), width=2, border_radius=22
+        camada, (*acento, 115), camada.get_rect(), width=2, border_radius=22
     )
-    # Pequeno detalhe colorido no topo do painel.
-    pygame.draw.line(camada, (*acento, 210), (24, 3), (retangulo.width - 24, 3), 3)
+    pygame.draw.line(
+        camada, (*acento, 220), (24, 3), (retangulo.width - 24, 3), 3
+    )
     superficie.blit(camada, retangulo.topleft)
 
 
-def desenhar_rotulo_secao(superficie, numero, titulo, subtitulo, x, y):
+def desenhar_rotulo_secao(superficie, numero, titulo, subtitulo, x, y,
+                           largura_texto=320):
     pygame.draw.circle(superficie, (36, 100, 143), (x + 15, y + 14), 15)
     pygame.draw.circle(superficie, COR_AZUL, (x + 15, y + 14), 15, 2)
     texto_numero = fonte_rotulo.render(str(numero), True, BRANCO)
@@ -1009,10 +1184,16 @@ def desenhar_rotulo_secao(superficie, numero, titulo, subtitulo, x, y):
         (x + 15 - texto_numero.get_width() // 2,
          y + 14 - texto_numero.get_height() // 2)
     )
-    texto_titulo = fonte_subtitulo.render(titulo, True, COR_TEXTO)
-    superficie.blit(texto_titulo, (x + 42, y - 1))
-    texto_sub = fonte_menu_menor.render(subtitulo, True, COR_TEXTO_SUAVE)
-    superficie.blit(texto_sub, (x + 42, y + 27))
+
+    area_titulo = pygame.Rect(x + 42, y - 2, largura_texto, 27)
+    desenhar_texto_ajustado(
+        superficie, titulo, COR_TEXTO, area_titulo, tamanho=21, minimo=15
+    )
+    area_subtitulo = pygame.Rect(x + 42, y + 26, largura_texto, 26)
+    desenhar_texto_ajustado(
+        superficie, subtitulo, COR_TEXTO_SUAVE, area_subtitulo,
+        tamanho=13, minimo=10
+    )
 
 
 def desenhar_botao(superficie, retangulo, texto, mouse_pos,
@@ -1028,12 +1209,10 @@ def desenhar_botao(superficie, retangulo, texto, mouse_pos,
     pygame.draw.rect(superficie, cor_fundo, area, border_radius=15)
     pygame.draw.rect(superficie, cor_linha, area, 2, border_radius=15)
 
-    fonte = pygame.font.SysFont("verdana", tamanho_fonte, bold=True)
-    imagem = fonte.render(texto, True, BRANCO)
-    superficie.blit(
-        imagem,
-        (area.centerx - imagem.get_width() // 2,
-         area.centery - imagem.get_height() // 2)
+    area_texto = area.inflate(-22, -8)
+    desenhar_texto_ajustado(
+        superficie, texto, BRANCO, area_texto,
+        tamanho=tamanho_fonte, minimo=10, alinhamento="centro"
     )
 
 
@@ -1041,7 +1220,9 @@ def desenhar_cartao_personagem(superficie, chave, retangulo, mouse_pos):
     selecionado = chave == personagem_atual
     hover = retangulo.collidepoint(mouse_pos)
     fundo_cartao = COR_CARTAO_HOVER if hover else COR_CARTAO
-    borda = COR_DESTAQUE if selecionado else ((83, 171, 215) if hover else (48, 83, 119))
+    borda = COR_DESTAQUE if selecionado else (
+        (83, 171, 215) if hover else (48, 83, 119)
+    )
 
     pygame.draw.rect(superficie, (3, 12, 27), retangulo.move(0, 3), border_radius=15)
     pygame.draw.rect(superficie, fundo_cartao, retangulo, border_radius=15)
@@ -1050,7 +1231,6 @@ def desenhar_cartao_personagem(superficie, chave, retangulo, mouse_pos):
         3 if selecionado else 1, border_radius=15
     )
 
-    # Pequeno fundo circular para destacar o personagem.
     centro_avatar = (retangulo.x + 43, retangulo.centery)
     pygame.draw.circle(superficie, (28, 61, 91), centro_avatar, 31)
     desenhar_passaro(
@@ -1058,17 +1238,27 @@ def desenhar_cartao_personagem(superficie, chave, retangulo, mouse_pos):
         escala=0.92, personagem=chave
     )
 
-    texto = fonte_menu.render(PERSONAGENS[chave]["nome"], True, COR_TEXTO)
-    superficie.blit(texto, (retangulo.x + 82, retangulo.y + 27))
+    area_nome = pygame.Rect(retangulo.x + 80, retangulo.y + 19,
+                            retangulo.width - 91, 25)
+    nome = PERSONAGENS[chave]["nome"]
+    desenhar_texto_ajustado(
+        superficie, nome, COR_TEXTO, area_nome,
+        tamanho=16, minimo=11
+    )
+
+    marca = "SELECIONADO" if selecionado else "SELECIONAR"
+    cor_marca = COR_DESTAQUE if selecionado else COR_TEXTO_SUAVE
+    area_marca = pygame.Rect(retangulo.x + 80, retangulo.y + 49,
+                             retangulo.width - 91, 20)
+    desenhar_texto_ajustado(
+        superficie, marca, cor_marca, area_marca,
+        tamanho=10, minimo=8
+    )
 
     if selecionado:
-        pygame.draw.circle(superficie, COR_VERDE, (retangulo.right - 17, retangulo.y + 17), 7)
-        pygame.draw.circle(superficie, (8, 35, 37), (retangulo.right - 17, retangulo.y + 17), 7, 2)
-        marca = fonte_rotulo.render("ESCOLHIDO", True, COR_DESTAQUE)
-        superficie.blit(marca, (retangulo.x + 82, retangulo.y + 51))
-    else:
-        dica = fonte_rotulo.render("SELECIONAR", True, COR_TEXTO_SUAVE)
-        superficie.blit(dica, (retangulo.x + 82, retangulo.y + 51))
+        pygame.draw.circle(
+            superficie, COR_VERDE, (retangulo.right - 16, retangulo.y + 16), 6
+        )
 
 
 def desenhar_previa_mapa(superficie, chave, retangulo):
@@ -1111,42 +1301,50 @@ def desenhar_cartao_mapa(superficie, chave, retangulo, mouse_pos):
     selecionado = chave == mapa_atual
     hover = retangulo.collidepoint(mouse_pos)
     fundo_cartao = COR_CARTAO_HOVER if hover else COR_CARTAO
-    borda = COR_DESTAQUE if selecionado else ((83, 171, 215) if hover else (48, 83, 119))
+    borda = COR_DESTAQUE if selecionado else (
+        (83, 171, 215) if hover else (48, 83, 119)
+    )
 
     pygame.draw.rect(superficie, (3, 12, 27), retangulo.move(0, 3), border_radius=15)
     pygame.draw.rect(superficie, fundo_cartao, retangulo, border_radius=15)
     pygame.draw.rect(superficie, borda, retangulo, 3 if selecionado else 1, border_radius=15)
     desenhar_previa_mapa(superficie, chave, retangulo)
 
-    # Descricoes em duas linhas para nunca ultrapassarem o cartao.
     textos = {
-        "dia": ("DIA", ("Ceu aberto e", "paisagem verde")),
+        "dia": ("DIA", ("Céu aberto e", "paisagem verde")),
         "noite": ("NOITE", ("Lua, estrelas e", "cidade iluminada")),
         "neve": ("NEVE", ("Montanhas e", "flocos de neve"))
     }
     titulo, descricao_linhas = textos[chave]
-    imagem_titulo = fonte_menu.render(titulo, True, COR_TEXTO)
-    superficie.blit(imagem_titulo, (retangulo.x + 143, retangulo.y + 14))
 
-    # Recorta a area de texto como protecao adicional em telas menores.
+    area_titulo = pygame.Rect(retangulo.x + 143, retangulo.y + 10,
+                              retangulo.width - 180, 28)
+    desenhar_texto_ajustado(
+        superficie, titulo, COR_TEXTO, area_titulo, tamanho=17, minimo=12
+    )
+
+    # Cada descrição tem duas linhas e é recortada ao espaço do cartão.
     area_texto = pygame.Rect(
         retangulo.x + 143, retangulo.y + 42,
-        retangulo.width - 153, 39
+        retangulo.width - 165, 38
     )
-    recorte_anterior = superficie.get_clip()
+    clip_anterior = superficie.get_clip()
     superficie.set_clip(area_texto)
     for indice, linha in enumerate(descricao_linhas):
-        imagem_linha = fonte_menu_menor.render(linha, True, COR_TEXTO_SUAVE)
-        superficie.blit(imagem_linha, (area_texto.x, area_texto.y + indice * 15))
-    superficie.set_clip(recorte_anterior)
+        fonte_linha, texto_linha = fonte_ajustada(
+            linha, area_texto.width, tamanho=12, minimo=9, negrito=True
+        )
+        imagem = fonte_linha.render(texto_linha, True, COR_TEXTO_SUAVE)
+        superficie.blit(imagem, (area_texto.x, area_texto.y + indice * 16))
+    superficie.set_clip(clip_anterior)
 
     if selecionado:
-        pygame.draw.circle(superficie, COR_VERDE, (retangulo.right - 19, retangulo.centery), 7)
-        pygame.draw.circle(superficie, (8, 35, 37), (retangulo.right - 19, retangulo.centery), 7, 2)
+        pygame.draw.circle(
+            superficie, COR_VERDE, (retangulo.right - 19, retangulo.centery), 7
+        )
 
 
 def desenhar_ranking_menu(superficie):
-    # Tabela interna do ranking.
     cabecalho = fonte_menu_menor.render("JOGADOR", True, COR_TEXTO_SUAVE)
     cabecalho_pontos = fonte_menu_menor.render("PONTOS", True, COR_TEXTO_SUAVE)
     superficie.blit(cabecalho, (RECT_RANKING.x + 18, RECT_RANKING.y + 13))
@@ -1160,22 +1358,20 @@ def desenhar_ranking_menu(superficie):
         (RECT_RANKING.right - 16, RECT_RANKING.y + 39), 1
     )
 
-    if not ranking:
-        desenhar_texto_central(
-            superficie, "Ainda sem pontuacoes", fonte_menu, COR_TEXTO,
-            RECT_RANKING.centerx, RECT_RANKING.y + 143
-        )
-        desenhar_texto_central(
-            superficie, "Jogue uma partida para entrar no ranking!",
-            fonte_menu_menor, COR_TEXTO_SUAVE,
-            RECT_RANKING.centerx, RECT_RANKING.y + 174
+    melhores = ranking[:10]
+    if not melhores:
+        mensagem = fonte_menu.render("Ainda não há pontuações", True, COR_TEXTO_SUAVE)
+        superficie.blit(
+            mensagem,
+            (RECT_RANKING.centerx - mensagem.get_width() // 2, RECT_RANKING.y + 125)
         )
     else:
-        for indice, item in enumerate(ranking[:7]):
-            y = RECT_RANKING.y + 51 + indice * 38
-            linha = pygame.Rect(RECT_RANKING.x + 10, y, RECT_RANKING.width - 20, 32)
-            cor_fundo = (24, 47, 76) if indice % 2 == 0 else (13, 34, 61)
-            pygame.draw.rect(superficie, cor_fundo, linha, border_radius=9)
+        altura_linha = 26
+        for indice, item in enumerate(melhores):
+            y = RECT_RANKING.y + 46 + indice * altura_linha
+            linha = pygame.Rect(RECT_RANKING.x + 7, y, RECT_RANKING.width - 14, 23)
+            cor_fundo = (19, 46, 72) if indice % 2 == 0 else (13, 35, 60)
+            pygame.draw.rect(superficie, cor_fundo, linha, border_radius=8)
 
             if indice == 0:
                 cor_posicao = (255, 211, 91)
@@ -1187,163 +1383,197 @@ def desenhar_ranking_menu(superficie):
                 cor_posicao = COR_TEXTO_SUAVE
 
             posicao = fonte_menu.render(f"{indice + 1:02d}", True, cor_posicao)
-            nome = fonte_ranking.render(item["nome"][:16], True, COR_TEXTO)
-            pontos = fonte_ranking_pontos.render(str(item["pontuacao"]), True, COR_DESTAQUE)
-            superficie.blit(posicao, (linha.x + 10, linha.centery - posicao.get_height() // 2))
-            superficie.blit(nome, (linha.x + 51, linha.centery - nome.get_height() // 2))
             superficie.blit(
-                pontos,
-                (linha.right - pontos.get_width() - 13,
-                 linha.centery - pontos.get_height() // 2)
+                posicao,
+                (linha.x + 10, linha.centery - posicao.get_height() // 2)
             )
 
-    # Recorde pessoal do nome digitado.
+            pontos_texto = str(item["pontuacao"])
+            imagem_pontos = fonte_ranking_pontos.render(pontos_texto, True, COR_DESTAQUE)
+            area_nome = pygame.Rect(linha.x + 51, linha.y + 2,
+                                    linha.width - imagem_pontos.get_width() - 83,
+                                    linha.height - 4)
+            desenhar_texto_ajustado(
+                superficie, item["nome"], COR_TEXTO, area_nome,
+                tamanho=14, minimo=9
+            )
+            superficie.blit(
+                imagem_pontos,
+                (linha.right - imagem_pontos.get_width() - 13,
+                 linha.centery - imagem_pontos.get_height() // 2)
+            )
+
     melhor = melhor_pontuacao(nome_jogador) if nome_jogador.strip() else 0
-    caixa_melhor = pygame.Rect(RECT_RANKING.x + 10, RECT_RANKING.bottom - 48,
-                               RECT_RANKING.width - 20, 38)
+    caixa_melhor = pygame.Rect(
+        RECT_RANKING.x + 10, RECT_RANKING.bottom - 48,
+        RECT_RANKING.width - 20, 38
+    )
     pygame.draw.rect(superficie, (29, 66, 86), caixa_melhor, border_radius=10)
-    rotulo = fonte_menu_menor.render("SEU MELHOR", True, (164, 219, 221))
-    valor = fonte_ranking_pontos.render(str(melhor), True, COR_DESTAQUE)
-    superficie.blit(rotulo, (caixa_melhor.x + 13, caixa_melhor.centery - rotulo.get_height() // 2))
-    superficie.blit(valor, (caixa_melhor.right - valor.get_width() - 14,
-                            caixa_melhor.centery - valor.get_height() // 2))
+    desenhar_texto_ajustado(
+        superficie, "SEU MELHOR", (164, 219, 221),
+        pygame.Rect(caixa_melhor.x + 13, caixa_melhor.y + 3, 180, 32),
+        tamanho=12, minimo=10
+    )
+    desenhar_texto_ajustado(
+        superficie, str(melhor), COR_DESTAQUE,
+        pygame.Rect(caixa_melhor.right - 85, caixa_melhor.y + 3, 70, 32),
+        tamanho=16, minimo=11, alinhamento="direita"
+    )
 
 
 def desenhar_status_arduino(superficie):
-    """Exibe o estado real da leitura, nao apenas a porta COM aberta."""
+    """Mostra estado, porta selecionada e uma indicação curta da última mensagem."""
     estados = {
-        "ATIVO": (f"SENSOR ATIVO  |  {distancia_cm:.1f} cm", (36, 120, 91), COR_VERDE),
-        "AGUARDANDO": ("PORTA ABERTA  |  AGUARDANDO SENSOR", (92, 78, 38), COR_DESTAQUE),
-        "SEM_DADOS": ("SEM DADOS  |  USE O TECLADO", (112, 78, 36), COR_DESTAQUE),
-        "SEM_ECO": ("SEM ECO DO SENSOR  |  USE O TECLADO", (112, 78, 36), COR_DESTAQUE),
-        "FORMATO_INVALIDO": ("DADOS RECEBIDOS  |  FORMATO INVALIDO", (112, 78, 36), COR_DESTAQUE),
-        "DESCONECTADO": ("ARDUINO DESCONECTADO  |  TECLADO", (112, 55, 58), (235, 135, 140)),
+        "ATIVO": (f"ARDUINO ATIVO  |  {PORTA}  |  {distancia_cm:.1f} cm", (36, 120, 91), COR_VERDE),
+        "AGUARDANDO": (f"{PORTA} ABERTA  |  AGUARDANDO DADOS", (92, 78, 38), COR_DESTAQUE),
+        "SEM_DADOS": (f"{PORTA} ABERTA  |  SEM DISTÂNCIA VÁLIDA", (112, 78, 36), COR_DESTAQUE),
+        "SEM_ECO": (f"{PORTA} ABERTA  |  SEM ECO RECENTE", (112, 78, 36), COR_DESTAQUE),
+        "FORMATO_INVALIDO": (f"{PORTA} ABERTA  |  FORMATO NÃO RECONHECIDO", (112, 78, 36), COR_DESTAQUE),
+        "DESCONECTADO": (f"ARDUINO DESCONECTADO  |  MODO TECLADO", (112, 55, 58), (235, 135, 140)),
     }
     texto, cor, borda = estados.get(STATUS_ARDUINO, estados["DESCONECTADO"])
-    caixa = pygame.Rect(LARGURA - 385, 42, 340, 37)
+    caixa = pygame.Rect(LARGURA - 405, 42, 360, 37)
     pygame.draw.rect(superficie, cor, caixa, border_radius=18)
     pygame.draw.rect(superficie, borda, caixa, 1, border_radius=18)
     pygame.draw.circle(superficie, borda, (caixa.x + 16, caixa.centery), 5)
-
-    imagem = fonte_menu_menor.render(texto, True, BRANCO)
-    limite = caixa.width - 43
-    if imagem.get_width() > limite:
-        # Encurta a mensagem sem deixar o texto vazar do indicador.
-        texto_curto = texto
-        while texto_curto and fonte_menu_menor.size(texto_curto + "...")[0] > limite:
-            texto_curto = texto_curto[:-1]
-        imagem = fonte_menu_menor.render(texto_curto + "...", True, BRANCO)
-    superficie.blit(imagem, (caixa.x + 29, caixa.centery - imagem.get_height() // 2))
+    area = pygame.Rect(caixa.x + 29, caixa.y + 3, caixa.width - 38, caixa.height - 6)
+    desenhar_texto_ajustado(
+        superficie, texto, BRANCO, area,
+        tamanho=11, minimo=8
+    )
 
 
 def desenhar_menu(superficie, nome_jogador, campo_nome_focado, aviso_menu):
-    # O mapa selecionado vira o fundo do menu, escurecido para destacar os paineis.
     superficie.blit(fundos[mapa_atual], (0, 0))
     camada = pygame.Surface((LARGURA, ALTURA), pygame.SRCALPHA)
     camada.fill((3, 12, 29, 184))
     superficie.blit(camada, (0, 0))
 
-    # Pontos luminosos discretos no topo e nas laterais.
     tempo = pygame.time.get_ticks() / 1000.0
     for i in range(22):
         x = (i * 67 + 23) % LARGURA
         y = 15 + (i * 31) % 110
         brilho = 90 + int(45 * (0.5 + 0.5 * pygame.math.Vector2(1, 0).rotate(i * 31 + tempo * 20).x))
-        pygame.draw.circle(superficie, (brilho, brilho + 15, min(255, brilho + 35)), (x, y), 1)
+        pygame.draw.circle(
+            superficie,
+            (brilho, brilho + 15, min(255, brilho + 35)),
+            (x, y), 1
+        )
 
-    # Cabecalho.
+    # Cabeçalho principal.
     desenhar_passaro(superficie, 355, 73, escala=0.82, personagem="classico")
     titulo = fonte_titulo.render("FLAPPY BIRD", True, COR_TEXTO)
     sombra = fonte_titulo.render("FLAPPY BIRD", True, (3, 10, 23))
     centro_titulo = 683
-    superficie.blit(sombra, (centro_titulo - titulo.get_width() // 2 + 3, 22 + 3))
+    superficie.blit(sombra, (centro_titulo - titulo.get_width() // 2 + 3, 25))
     superficie.blit(titulo, (centro_titulo - titulo.get_width() // 2, 22))
     desenhar_texto_central(
-        superficie, "DESAFIO DO SENSOR ULTRASSONICO", fonte_menu_menor,
+        superficie, "DESAFIO COM SENSOR ULTRASSÔNICO", fonte_menu_menor,
         (171, 205, 229), centro_titulo, 79
     )
     desenhar_status_arduino(superficie)
 
-    # Paineis principais.
     desenhar_painel_menu(superficie, PAINEL_JOGADOR, (73, 171, 218))
     desenhar_painel_menu(superficie, PAINEL_MAPAS, (116, 159, 230))
     desenhar_painel_menu(superficie, PAINEL_RANKING, (227, 183, 95))
 
-    # Painel 1: nome e personagens.
+    # Painel 1: jogador e personagem.
     desenhar_rotulo_secao(
         superficie, "1", "JOGADOR", "Digite seu nome e escolha um personagem",
-        PAINEL_JOGADOR.x + 24, PAINEL_JOGADOR.y + 22
+        PAINEL_JOGADOR.x + 24, PAINEL_JOGADOR.y + 22, 320
     )
-    etiqueta_nome = fonte_rotulo.render("NOME DO JOGADOR", True, (178, 207, 229))
-    superficie.blit(etiqueta_nome, (RECT_NOME.x + 2, RECT_NOME.y - 20))
+    desenhar_texto_ajustado(
+        superficie, "NOME DO JOGADOR", (178, 207, 229),
+        pygame.Rect(RECT_NOME.x + 2, RECT_NOME.y - 23, 330, 19),
+        tamanho=12, minimo=10
+    )
 
     borda_nome = COR_DESTAQUE if campo_nome_focado else (74, 125, 163)
     pygame.draw.rect(superficie, (8, 25, 48), RECT_NOME, border_radius=12)
     pygame.draw.rect(superficie, borda_nome, RECT_NOME, 2, border_radius=12)
     if campo_nome_focado:
-        pygame.draw.circle(superficie, COR_VERDE, (RECT_NOME.right - 17, RECT_NOME.centery), 5)
+        pygame.draw.circle(
+            superficie, COR_VERDE, (RECT_NOME.right - 17, RECT_NOME.centery), 5
+        )
 
-    texto_nome = nome_jogador if nome_jogador else "Clique aqui para digitar..."
+    texto_nome = nome_jogador if nome_jogador else "Clique aqui para digitar…"
     cor_nome = COR_TEXTO if nome_jogador else (128, 153, 176)
-    imagem_nome = fonte_menu.render(texto_nome, True, cor_nome)
-    superficie.blit(
-        imagem_nome,
-        (RECT_NOME.x + 15, RECT_NOME.centery - imagem_nome.get_height() // 2)
+    area_nome = pygame.Rect(RECT_NOME.x + 14, RECT_NOME.y + 5,
+                            RECT_NOME.width - 43, RECT_NOME.height - 10)
+    desenhar_texto_ajustado(
+        superficie, texto_nome, cor_nome, area_nome,
+        tamanho=16, minimo=10
     )
 
-    legenda_personagem = fonte_rotulo.render("PERSONAGENS DISPONIVEIS", True, (178, 207, 229))
-    superficie.blit(legenda_personagem, (68, 302))
+    desenhar_texto_ajustado(
+        superficie, "PERSONAGENS DISPONÍVEIS", (178, 207, 229),
+        pygame.Rect(68, 297, 350, 21), tamanho=12, minimo=10
+    )
     mouse_pos = pygame.mouse.get_pos()
     for chave, retangulo in RECT_PERSONAGENS:
         desenhar_cartao_personagem(superficie, chave, retangulo, mouse_pos)
     desenhar_botao(
-        superficie, RECT_PERSONAGEM_ALEATORIO, "PERSONAGEM ALEATORIO", mouse_pos,
-        cor=(64, 49, 105), cor_borda=(160, 132, 222), tamanho_fonte=14
+        superficie, RECT_PERSONAGEM_ALEATORIO, "PERSONAGEM ALEATÓRIO", mouse_pos,
+        cor=(64, 49, 105), cor_borda=(160, 132, 222), tamanho_fonte=13
     )
 
-    # Painel 2: selecao dos cenarios.
+    # Painel 2: cenários.
     desenhar_rotulo_secao(
-        superficie, "2", "CENARIO", "Escolha onde sua partida vai acontecer",
-        PAINEL_MAPAS.x + 24, PAINEL_MAPAS.y + 22
+        superficie, "2", "CENÁRIO", "Escolha onde sua partida vai acontecer",
+        PAINEL_MAPAS.x + 24, PAINEL_MAPAS.y + 22, 320
     )
     for chave, retangulo in RECT_MAPAS:
         desenhar_cartao_mapa(superficie, chave, retangulo, mouse_pos)
     desenhar_botao(
-        superficie, RECT_MAPA_ALEATORIO, "MAPA ALEATORIO", mouse_pos,
-        cor=(64, 49, 105), cor_borda=(160, 132, 222), tamanho_fonte=14
+        superficie, RECT_MAPA_ALEATORIO, "MAPA ALEATÓRIO", mouse_pos,
+        cor=(64, 49, 105), cor_borda=(160, 132, 222), tamanho_fonte=13
     )
 
-    # Painel 3: ranking persistente.
+    # Painel 3: ranking.
     desenhar_rotulo_secao(
-        superficie, "3", "RANKING", "Os melhores resultados ficam salvos",
-        PAINEL_RANKING.x + 24, PAINEL_RANKING.y + 22
+        superficie, "3", "RANKING", "As melhores pontuações ficam salvas",
+        PAINEL_RANKING.x + 24, PAINEL_RANKING.y + 22, 355
     )
     desenhar_ranking_menu(superficie)
 
-    # Rodape com acoes principais.
+    # Rodapé: ações principais.
     desenhar_botao(
-        superficie, RECT_SURPRESA, "TUDO ALEATORIO", mouse_pos,
-        cor=(76, 54, 112), cor_borda=(176, 145, 225), tamanho_fonte=15
+        superficie, RECT_SURPRESA, "TUDO ALEATÓRIO", mouse_pos,
+        cor=(76, 54, 112), cor_borda=(176, 145, 225), tamanho_fonte=14
     )
     desenhar_botao(
         superficie, RECT_COMECAR, "JOGAR AGORA", mouse_pos,
-        cor=(25, 116, 79), cor_borda=(111, 231, 164), tamanho_fonte=22
+        cor=(25, 116, 79), cor_borda=(111, 231, 164), tamanho_fonte=21
     )
     desenhar_botao(
         superficie, RECT_SAIR, "SAIR  |  ESC", mouse_pos,
-        cor=(104, 48, 57), cor_borda=(220, 126, 132), tamanho_fonte=15
+        cor=(104, 48, 57), cor_borda=(220, 126, 132), tamanho_fonte=14
     )
 
     if aviso_menu:
-        aviso = fonte_menu_menor.render(aviso_menu, True, (255, 155, 142))
-        superficie.blit(aviso, (RECT_NOME.x + 2, RECT_NOME.bottom + 5))
+        desenhar_texto_ajustado(
+            superficie, aviso_menu, (255, 155, 142),
+            pygame.Rect(RECT_NOME.x + 2, RECT_NOME.bottom + 4, 350, 18),
+            tamanho=11, minimo=9
+        )
 
     if sensor_esta_ativo():
-        texto_ajuda = f"Sensor ativo: {distancia_cm:.1f} cm. Aproxime ou afaste a mao para controlar o personagem."
+        texto_ajuda = (
+            f"Sensor ativo em {PORTA}: {distancia_cm:.1f} cm. Aproxime ou afaste a mão para controlar."
+        )
+    elif ultima_mensagem_serial:
+        texto_ajuda = (
+            f"Último dado recebido ({PORTA}): {ultima_mensagem_serial[:55]}  |  F5: reconectar"
+        )
     else:
-        texto_ajuda = "Sensor sem leitura: use W / S ou as setas. Pressione F5 para reconectar o Arduino."
-    dica = fonte_menu_menor.render(texto_ajuda, True, (198, 215, 231))
-    superficie.blit(dica, (LARGURA // 2 - dica.get_width() // 2, 728))
+        texto_ajuda = (
+            f"Aguardando dados em {PORTA}: use W/S ou as setas. Pressione F5 para reconectar."
+        )
+    desenhar_texto_ajustado(
+        superficie, texto_ajuda, (198, 215, 231),
+        pygame.Rect(35, 724, LARGURA - 70, 25),
+        tamanho=11, minimo=9, alinhamento="centro"
+    )
 
 
 # ============================================================
@@ -1371,16 +1601,20 @@ def desenhar_game_over(superficie, nome_jogador, recorde_superado):
     titulo = fonte_game_over.render("FIM DE JOGO", True, (255, 105, 75))
     superficie.blit(titulo, (painel.centerx - titulo.get_width() // 2, painel.y + 30))
 
-    nome = fonte_game_over_menor.render(f"JOGADOR: {nome_jogador}", True, BRANCO)
-    pontos = fonte_game_over_menor.render(f"PONTUACAO: {pontuacao}", True, BRANCO)
-    recorde_texto = fonte_game_over_menor.render(
-        f"SEU RECORDE: {melhor_pontuacao(nome_jogador)}", True, AMARELO
+    desenhar_texto_ajustado(
+        superficie, f"JOGADOR: {nome_jogador}", BRANCO,
+        pygame.Rect(painel.x + 35, painel.y + 105, painel.width - 70, 35),
+        tamanho=20, minimo=13, alinhamento="centro"
     )
-    superficie.blit(nome, (painel.centerx - nome.get_width() // 2, painel.y + 115))
-    superficie.blit(pontos, (painel.centerx - pontos.get_width() // 2, painel.y + 165))
-    superficie.blit(
-        recorde_texto,
-        (painel.centerx - recorde_texto.get_width() // 2, painel.y + 215)
+    desenhar_texto_ajustado(
+        superficie, f"PONTUAÇÃO: {pontuacao}", BRANCO,
+        pygame.Rect(painel.x + 35, painel.y + 155, painel.width - 70, 35),
+        tamanho=20, minimo=13, alinhamento="centro"
+    )
+    desenhar_texto_ajustado(
+        superficie, f"SEU RECORDE: {melhor_pontuacao(nome_jogador)}", AMARELO,
+        pygame.Rect(painel.x + 35, painel.y + 205, painel.width - 70, 35),
+        tamanho=20, minimo=13, alinhamento="centro"
     )
 
     if recorde_superado:
@@ -1389,10 +1623,10 @@ def desenhar_game_over(superficie, nome_jogador, recorde_superado):
     else:
         mensagem = "Continue tentando para superar seu recorde!"
         cor_mensagem = (210, 225, 245)
-    imagem_mensagem = fonte_menu.render(mensagem, True, cor_mensagem)
-    superficie.blit(
-        imagem_mensagem,
-        (painel.centerx - imagem_mensagem.get_width() // 2, painel.y + 275)
+    desenhar_texto_ajustado(
+        superficie, mensagem, cor_mensagem,
+        pygame.Rect(painel.x + 30, painel.y + 270, painel.width - 60, 32),
+        tamanho=16, minimo=11, alinhamento="centro"
     )
 
     mouse_pos = pygame.mouse.get_pos()
@@ -1405,11 +1639,13 @@ def desenhar_game_over(superficie, nome_jogador, recorde_superado):
         cor=(22, 70, 112), cor_borda=(100, 190, 240), tamanho_fonte=17
     )
 
-    dica = fonte_menu_menor.render(
-        "Atalhos: ESPACO = jogar novamente | M = menu | ESC = sair",
-        True, (205, 220, 235)
+    desenhar_texto_ajustado(
+        superficie,
+        "Atalhos: ESPAÇO = jogar novamente | M = menu | ESC = sair",
+        (205, 220, 235),
+        pygame.Rect(painel.x + 25, painel.bottom - 51, painel.width - 50, 25),
+        tamanho=11, minimo=9, alinhamento="centro"
     )
-    superficie.blit(dica, (painel.centerx - dica.get_width() // 2, painel.bottom - 42))
 
 
 # ============================================================
@@ -1435,7 +1671,7 @@ def iniciar_partida():
     global recorde_superado
 
     if not nome_jogador.strip():
-        aviso_menu = "Digite seu nome antes de comecar."
+        aviso_menu = "Digite seu nome antes de começar."
         return
 
     pontuacao = 0
@@ -1689,7 +1925,6 @@ try:
         pygame.display.flip()
 
 finally:
-    # Garante o fechamento da porta serial e do Pygame ao sair.
-    if arduino is not None and arduino.is_open:
-        arduino.close()
+    # Libera a COM mesmo ao fechar pela tecla ESC ou pelo botão da janela.
+    fechar_arduino()
     pygame.quit()
